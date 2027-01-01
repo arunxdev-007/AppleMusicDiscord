@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Apple Music for Discord")]
 [assembly: AssemblyDescription("Shows the song playing in Apple Music on your Discord status")]
 [assembly: AssemblyVersion("3.2.0.0")]
-[assembly: AssemblyInformationalVersion("3.2.0-beta.4")]
+[assembly: AssemblyInformationalVersion("3.2.0")]
 [assembly: AssemblyFileVersion("3.2.0.0")]
 
 namespace AppleMusicDiscord

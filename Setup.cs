@@ -6,7 +6,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Apple Music for Discord Setup")]
-[assembly: AssemblyInformationalVersion("3.2.0-beta.4")]
+[assembly: AssemblyInformationalVersion("3.2.0")]
 [assembly: AssemblyVersion("3.2.0.0")]
 
 static class Setup
@@ -102,7 +102,7 @@ static class Setup
                 return 0;
             }
             if (args.Length != 0) return 1;
-            if (!Ask("Install Apple Music for Discord 3.2.0-beta.4 (unsigned review build) for this account?\n\n" + Folder + "\n\nSetup adds a Start menu shortcut. Close any running copy first.")) return 0;
+            if (!Ask("Install Apple Music for Discord 3.2.0 (unsigned build) for this account?\n\n" + Folder + "\n\nSetup adds a Start menu shortcut. Close any running copy first.")) return 0;
             using (ReserveTargets())
             {
                 Directory.CreateDirectory(Folder);
@@ -121,7 +121,7 @@ static class Setup
                 using (var key = Registry.CurrentUser.CreateSubKey(Key))
                 {
                     key.SetValue("DisplayName", Name);
-                    key.SetValue("DisplayVersion", "3.2.0-beta.4");
+                    key.SetValue("DisplayVersion", "3.2.0");
                     key.SetValue("DisplayIcon", App);
                     key.SetValue("InstallLocation", Folder);
                     key.SetValue("UninstallString", "\"" + Uninstaller + "\" --uninstall");

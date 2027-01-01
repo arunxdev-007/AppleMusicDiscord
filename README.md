@@ -1,13 +1,13 @@
 # Apple Music for Discord
 
-Private Windows review v3.2.0-beta.4. Unsigned. The download link below points to the published stable release.
+Windows v3.2.0 · Unsigned. Playback quality detection is experimental. Live Windows and Discord verification is pending.
 
 Show friends what you're listening to on Windows. This small C# tray app reads Apple Music playback through Windows media controls and updates Discord Rich Presence with the song, artist, progress and matching album artwork.
 
-**[Download the Windows installer](https://github.com/arunxdev-007/AppleMusicDiscord/releases/latest/download/AppleMusicDiscord-Setup.exe)** · [Releases and checksums](https://github.com/arunxdev-007/AppleMusicDiscord/releases)
+**[Download the Windows installer](https://github.com/arunxdev-007/AppleMusicDiscord/raw/refs/heads/main/windows/AppleMusicDiscord-Setup.exe)** · [SHA-256](windows/SHA256SUMS.txt) · [Releases](https://github.com/arunxdev-007/AppleMusicDiscord/releases)
 
 > [!IMPORTANT]
-> I don't have a code-signing certificate yet, so the installer and app are unsigned. Windows may show **Unknown publisher** or a SmartScreen warning. Download only from this repository's Releases page. Check the SHA-256 value against the release before installing. A matching hash verifies the file contents, but doesn't certify the publisher or guarantee safety. Keep Windows security protections enabled.
+> I don't have a code-signing certificate yet, so the installer and app are unsigned. Windows may show **Unknown publisher** or a SmartScreen warning. Download from this repository's download link or Releases page. Check the SHA-256 value against the corresponding checksum before installing. A matching hash verifies the file contents, but doesn't certify the publisher or guarantee safety. Keep Windows security protections enabled.
 
 ## Get started
 
@@ -61,8 +61,8 @@ Get-FileHash .\AppleMusicDiscord-Setup.exe -Algorithm SHA256
 
 Independent project by Arun Kumar. Unaffiliated with Apple or Discord.
 
-### Private review checks
+### Build checks
 
-In a fresh Windows checkout run test.cmd with .NET Framework 4.8. This rebuilds both executables, runs offline regression tests, and checks the setup payload against the player. The Windows framework compiler can produce different hashes. To reproduce the private review binaries on Linux with Mono 6.12, bash, curl, unzip and sha256sum, run **bash rebuild.sh** from a clean source folder. It verifies both Microsoft NuGet packages against the pinned digests before using Roslyn 4.8 and .NET Framework 4.8 reference assemblies. It leaves the temporary compiler workspace at the displayed path. Neither script installs the app.
+In a fresh Windows checkout run test.cmd with .NET Framework 4.8. This rebuilds both executables, runs offline regression tests, and checks the setup payload against the player. The Windows framework compiler can produce different hashes. To reproduce the Windows binaries on Linux with Mono 6.12, bash, curl, unzip and sha256sum, run **bash rebuild.sh** from a clean source folder. It verifies both Microsoft NuGet packages against the pinned digests before using Roslyn 4.8 and .NET Framework 4.8 reference assemblies. It leaves the temporary compiler workspace at the displayed path. Neither script installs the app.
 
 Use a separate Windows test account. Setup replaces the current account's installed copies. It expects local fixed storage and ordinary directories without junctions. Uninstall leaves preferences and may leave a staging folder in local application data. Returning to the older official build is a separate manual installation. That build can resume sharing automatically with a stored ID and ignores this version's privacy preferences.

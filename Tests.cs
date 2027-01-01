@@ -447,8 +447,8 @@ class Tests
     static void UpdateTests()
     {
         string tag;
-        var valid = Release("v3.2.0-beta.5",true);
-        var stable = Release("v3.2.0",false);
+        var valid = Release("v3.2.1-beta.5",true);
+        var stable = Release("v3.2.1",false);
         var js = new JavaScriptSerializer();
         var json = js.Serialize(new[]{valid});
         Func<string,Updates.Asset> parse = data => Updates.Pick(Updates.Decode(Encoding.UTF8.GetBytes(data)),true,out tag);
@@ -461,9 +461,9 @@ class Tests
         Assert(parse(json.Replace("sha256:","sha1:"))==null,"wrong digest algorithm rejected");
         Assert(parse(json.Replace("github.com/","github.com.example.org/"))==null,"lookalike download rejected");
         Assert(parse(json.Replace("/download/","/download/../"))==null,"path traversal rejected");
-        Assert(parse(json.Replace("/download/v3.2.0-beta.5/","/download/v3.2.0-beta.2/"))==null,"tag and download mismatch rejected");
+        Assert(parse(json.Replace("/download/v3.2.1-beta.5/","/download/v3.2.0-beta.2/"))==null,"tag and download mismatch rejected");
         Assert(parse(json.Replace("AppleMusicDiscord-Setup.exe","AppleMusicDiscord-Setup.apk"))==null,"foreign platform rejected");
-        Assert(Updates.Pick(new[]{Release(Updates.Current,true)},true,out tag)==null,"same build skipped");
+        Assert(Updates.Pick(new[]{Release(Updates.Current,false)},true,out tag)==null,"same build skipped");
         Assert(Updates.Pick(new[]{valid},false,out tag)==null,"beta opt-out suppresses newer beta");
         Assert(Updates.Pick(new[]{Release("v3.1.1-beta.2",true)},true,out tag)==null,"older beta cannot roll back");
         Assert(Updates.Pick(new[]{valid,stable},true,out tag)==stable.assets[0],"same-version stable outranks newer beta");
@@ -486,7 +486,7 @@ class Tests
         Reject(()=>Updates.Verify(new MemoryStream(new byte[4095]),stable.assets[0]),"truncated download rejected");
         Reject(()=>Updates.Verify(new MemoryStream(new byte[4097]),stable.assets[0]),"appended bytes rejected");
         Reject(()=>Updates.VerifyIdentity("dist/AppleMusicDiscord.exe",Updates.Current),"player rejected as installer");
-        Reject(()=>Updates.VerifyIdentity("dist/AppleMusicDiscord-Setup.exe","v3.2.0-beta.5"),"other beta product version rejected");
+        Reject(()=>Updates.VerifyIdentity("dist/AppleMusicDiscord-Setup.exe","v3.2.1-beta.5"),"other beta product version rejected");
     }
 
     static void FileTests()
@@ -573,7 +573,7 @@ class Tests
         QualityTests().GetAwaiter().GetResult();
         UpdateTests();
         FileTests();
-        var stable=Release("v3.2.0",false);
+        var stable=Release("v3.2.1",false);
         var beta=Release("v3.3.0-beta.10",true);
         var list=new[]{beta,stable,Release("v3.3.0-beta.2",true)};
         string tag;
@@ -596,9 +596,9 @@ class Tests
             Assert(v.ProductVersion==Updates.Current.Substring(1) && v.FileVersion=="3.2.0.0" && v.FileDescription==(name.Contains("Setup")?"Apple Music for Discord Setup":"Apple Music for Discord"),name+" identity");
         }
         Updates.VerifyIdentity("dist/AppleMusicDiscord-Setup.exe", Updates.Current);
-        Assert(true, "review setup exact beta product identity");
-        try { Updates.VerifyIdentity("dist/AppleMusicDiscord-Setup.exe", "v3.2.0"); throw new Exception(); }
-        catch (InvalidDataException) { Assert(true,"beta cannot masquerade as stable"); }
+        Assert(true, "exact stable product identity");
+        try { Updates.VerifyIdentity("dist/AppleMusicDiscord-Setup.exe", "v3.2.0-beta.4"); throw new Exception(); }
+        catch (InvalidDataException) { Assert(true,"stable cannot masquerade as beta"); }
         if(args.Length==3)
         {
             var releases=Updates.Decode(File.ReadAllBytes(args[2]));

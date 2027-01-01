@@ -20,7 +20,7 @@ namespace AppleMusicDiscord
     {
         const string Repo = "arunxdev-007/AppleMusicDiscord";
         const string FileName = "AppleMusicDiscord-Setup.exe";
-        public const string Current = "v3.2.0-beta.4";
+        public const string Current = "v3.2.0";
         public class Release
         {
             public string tag_name { get; set; }
