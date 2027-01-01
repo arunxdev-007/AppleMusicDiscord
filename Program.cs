@@ -22,29 +22,60 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Apple Music for Discord")]
 [assembly: AssemblyProduct("Apple Music for Discord")]
 [assembly: AssemblyDescription("Shows the song playing in Apple Music on your Discord status")]
-[assembly: AssemblyVersion("3.1.0.0")]
-[assembly: AssemblyFileVersion("3.1.0.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyInformationalVersion("3.2.0-beta.4")]
+[assembly: AssemblyFileVersion("3.2.0.0")]
 
 namespace AppleMusicDiscord
 {
     class Song
     {
-        public string Title, Artist, Album;
-        public double Position, Duration;
+        public string Title, Artist, Album, AppId;
+        public bool UniqueSession;
+        public long SessionNumber;
+        public string RouteKey { get { return UniqueSession && Media.PackagedApple(AppId) ? SessionNumber + "\n" + AppId + "\n" + Id : null; } }
+        public double Position, Duration, Offset;
+        public DateTime Sampled = DateTime.UtcNow;
+        public long StartMs { get { return (long)((Sampled - new DateTime(1970,1,1)).TotalMilliseconds - Position * 1000); } }
         public bool Playing;
+        public bool Eligible(DateTime now)
+        {
+            double age = (now - Sampled).TotalSeconds;
+            return Playing && age >= 0 && age < 3 && (Duration == 0 || Position + age < Duration);
+        }
         public string Id { get { return Title + "\n" + Artist + "\n" + Album; } }
     }
 
     class TrackInfo
     {
         public string CoverUrl, Link;
+        public bool Matched;
+        // Apple search results describe the catalog. Only import a matching public track link.
+        internal void ApplyTrackLink(Dictionary<string,object> result)
+        {
+            object field, id;
+            Link = null;
+            Matched = false;
+            if (result == null || !result.TryGetValue("trackViewUrl",out field) ||
+                !result.TryGetValue("trackId",out id) || !(id is int || id is long)) return;
+            string number = Convert.ToString(id,CultureInfo.InvariantCulture);
+            Uri url;
+            if (!Uri.TryCreate(field as string,UriKind.Absolute,out url) || url.Scheme != "https" ||
+                url.UserInfo != "" || !url.IsDefaultPort || (url.Host != "music.apple.com" && url.Host != "itunes.apple.com")) return;
+            bool songUrl = url.AbsolutePath.Contains("/song/") && url.AbsolutePath.EndsWith("/"+number,StringComparison.Ordinal);
+            bool albumUrl = url.AbsolutePath.Contains("/album/") && url.Query.TrimStart('?').Split('&').Contains("i="+number);
+            if (!songUrl && !albumUrl) return;
+            Link = url.GetLeftPart(UriPartial.Path) + (albumUrl ? "?i=" + number : "");
+            Matched = true;
+        }
         public Image Cover, Backdrop;
     }
 
     // Reads and controls Apple Music through Windows' media controls.
     static class Media
     {
-        static object manager, current;
+        static object manager, current, previous;
+        static long sessionNumber;
 
         // Windows' media controls are reached by reflection, so no extra DLLs are needed.
         static async Task<object> Await(object operation, Type resultType)
@@ -54,8 +85,18 @@ namespace AppleMusicDiscord
             var asTask = extensions.GetMethods().First(m => m.Name == "AsTask" && m.GetParameters().Length == 1
                 && m.GetParameters()[0].ParameterType.Name == "IAsyncOperation`1");
             var task = (Task)asTask.MakeGenericMethod(resultType).Invoke(null, new[] { operation });
+            if (await Task.WhenAny(task, Task.Delay(3500)) != task)
+            {
+                ObserveLateResult(task);
+                throw new TimeoutException("Windows media controls timed out.");
+            }
             await task;
             return task.GetType().GetProperty("Result").GetValue(task, null);
+        }
+
+        static async void ObserveLateResult(Task task)
+        {
+            try { await task; } catch (Exception) { } // Superseded Windows request.
         }
 
         static Task<object> CallAsync(Type type, object target, string name)
@@ -74,130 +115,280 @@ namespace AppleMusicDiscord
             return target.GetType().GetMethod(name, Type.EmptyTypes).Invoke(target, null);
         }
 
+        internal static bool PackagedApple(string id)
+        {
+            const string prefix = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!";
+            return id != null && id.Length > prefix.Length && id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool Apple(string id)
+        {
+            return PackagedApple(id) || String.Equals(id,"AppleMusic.exe",StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string Clean(string value)
+        {
+            string text = (value ?? "").Replace('\n',' ').Replace('\r',' ').Trim();
+            if (text.Length <= 1024) return text;
+            return text.Substring(0, char.IsHighSurrogate(text[1023]) ? 1023 : 1024);
+        }
+
+        internal static Song Create(string title, string artist, string album, bool playing,
+            double offset, double end, double position, double age)
+        {
+            title = Clean(title);
+            if (title.Length == 0) return null;
+            var parts = Clean(artist).Split(new[] { " \u2014 " }, 2, StringSplitOptions.None);
+            album = Clean(album);
+            if (album.Length == 0 && parts.Length == 2) album = Clean(parts[1]);
+            foreach (var suffix in new[] { " - Single", " - EP" })
+                if (album.EndsWith(suffix, StringComparison.Ordinal)) album = album.Substring(0, album.Length - suffix.Length);
+            double duration = Math.Max(0, end - offset);
+            if (duration > TimeSpan.MaxValue.TotalSeconds - 1) return null;
+            double elapsed = Math.Max(0, position - offset);
+            // A sample older than the entire track is expired, not back at its last position.
+            if (playing && age > 0 && duration > 0) elapsed += age;
+            return new Song { Title = title, Artist = Clean(parts[0]), Album = album, Playing = playing,
+                Offset = offset, Duration = duration, Position = Math.Min(elapsed, duration) };
+        }
+
+        static string Status(object session)
+        {
+            return Get(Call(session, "GetPlaybackInfo"), "PlaybackStatus").ToString();
+        }
+
+        static bool uniqueSession;
+        internal static object Select(IEnumerable sessions, object preferred = null)
+        {
+            object paused = null, playing = null;
+            int playingCount = 0;
+            bool complete = true;
+            foreach (object session in sessions)
+            {
+                try
+                {
+                    if (!Apple((string)Get(session, "SourceAppUserModelId"))) continue;
+                    string state = Status(session);
+                    if (state == "Playing") playingCount++;
+                    if (state == "Playing" && (playing == null || ReferenceEquals(session, preferred))) playing = session;
+                    if (state == "Paused" && (paused == null || ReferenceEquals(session, preferred))) paused = session;
+                }
+                catch (TargetInvocationException) { complete=false; } // A session disappeared during enumeration.
+            }
+            uniqueSession = complete && playingCount == 1;
+            return playing ?? paused;
+        }
+
         public static async Task<Song> ReadAsync()
         {
-            if (manager == null)
-            {
-                Type type = Type.GetType("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime", true);
-                manager = await CallAsync(type, null, "RequestAsync");
-            }
-            foreach (object session in (IEnumerable)Call(manager, "GetSessions"))
-            {
-                if (((string)Get(session, "SourceAppUserModelId")).IndexOf("AppleMusic", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                current = session;
-                MethodInfo read = session.GetType().GetMethod("TryGetMediaPropertiesAsync");
-                object info = await Await(read.Invoke(session, null), read.ReturnType.GetGenericArguments()[0]);
-                bool playing = Get(Call(session, "GetPlaybackInfo"), "PlaybackStatus").ToString() == "Playing";
-                object line = Call(session, "GetTimelineProperties");
-                double duration = ((TimeSpan)Get(line, "EndTime")).TotalSeconds;
-                double position = ((TimeSpan)Get(line, "Position")).TotalSeconds;
-                if (playing) position += (DateTimeOffset.UtcNow - (DateTimeOffset)Get(line, "LastUpdatedTime")).TotalSeconds;
-                string[] parts = ((string)Get(info, "Artist")).Split(new[] { " \u2014 " }, StringSplitOptions.None);
-                string album = parts.Length > 1 ? parts[1] : (string)Get(info, "AlbumTitle");
-                string title = (string)Get(info, "Title");
-                if (string.IsNullOrEmpty(title)) return null;
-                return new Song {
-                    Title = title, Artist = parts[0], Playing = playing, Duration = duration,
-                    Album = (album ?? "").Replace(" - Single", "").Replace(" - EP", ""),
-                    Position = Math.Max(0, Math.Min(position, duration)) };
-            }
             current = null;
-            return null;
+            try
+            {
+                if (manager == null)
+                {
+                    Type type = Type.GetType("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime", true);
+                    manager = await CallAsync(type, null, "RequestAsync");
+                }
+                return await SnapshotAsync(Selected, session =>
+                    CallAsync(session.GetType(), session, "TryGetMediaPropertiesAsync"));
+            }
+            catch { manager = null; throw; }
+        }
+
+        static object Selected()
+        {
+            return Select((IEnumerable)Call(manager, "GetSessions"), Call(manager, "GetCurrentSession"));
+        }
+
+        internal static async Task<Song> SnapshotAsync(Func<object> select, Func<object,Task<object>> read)
+        {
+            current = null;
+            object session = select();
+            if (session == null) return null;
+            var before = Call(session,"GetTimelineProperties");
+            var started = Stopwatch.StartNew();
+            var info = await read(session);
+            // Metadata belongs only to the same session. A replacement can have the same app ID.
+            if (info == null || !ReferenceEquals(session, select())) return null;
+            var state = Status(session);
+            if (state != "Paused" && state != "Playing") return null;
+            var line = Call(session,"GetTimelineProperties");
+            double delta = ((TimeSpan)Get(line,"Position") - (TimeSpan)Get(before,"Position")).TotalSeconds;
+            if (!Equals(Get(before,"EndTime"), Get(line,"EndTime")) ||
+                !Equals(Get(before,"StartTime"), Get(line,"StartTime")) ||
+                delta < -1 || delta > started.Elapsed.TotalSeconds + 2) return null;
+            string artist = Clean((string)Get(info, "Artist"));
+            if (artist.Length == 0) artist = (string)Get(info, "AlbumArtist");
+            var result = Create((string)Get(info, "Title"), artist, (string)Get(info, "AlbumTitle"),
+                state == "Playing", ((TimeSpan)Get(line,"StartTime")).TotalSeconds,
+                ((TimeSpan)Get(line,"EndTime")).TotalSeconds, ((TimeSpan)Get(line,"Position")).TotalSeconds,
+                (DateTimeOffset.UtcNow - (DateTimeOffset)Get(line,"LastUpdatedTime")).TotalSeconds);
+            if (result != null)
+            {
+                if (!ReferenceEquals(previous,session)) sessionNumber++;
+                previous = session;
+                result.SessionNumber = sessionNumber;
+                result.AppId = (string)Get(session,"SourceAppUserModelId");
+                result.UniqueSession = uniqueSession;
+                current = session;
+            }
+            return result;
         }
 
         // action: TryTogglePlayPauseAsync, TrySkipNextAsync, TrySkipPreviousAsync, TryChangePlaybackPositionAsync
         public static async Task ControlAsync(string action, params object[] args)
         {
-            if (current == null) return;
+            if (current == null || !ReferenceEquals(current, Selected())) return;
             MethodInfo method = current.GetType().GetMethod(action);
-            await Await(method.Invoke(current, args), method.ReturnType.GetGenericArguments()[0]);
+            if (!(bool)await Await(method.Invoke(current, args), method.ReturnType.GetGenericArguments()[0]))
+                throw new IOException("Apple Music declined this control.");
         }
     }
 
     // Talks to the Discord desktop app over its local named pipe.
     class Discord : IDisposable
     {
-        NamedPipeClientStream pipe;
+        static readonly int Pid = GetPid();
+        static int GetPid() { using (var process = Process.GetCurrentProcess()) return process.Id; }
+        readonly Stream pipe;
+        readonly SemaphoreSlim writer = new SemaphoreSlim(1,1);
+        TaskCompletionSource<bool> pending;
+        string nonce;
+        Task listener;
+        volatile bool closed;
+        internal Discord(Stream stream) { pipe = stream; }
+
+        static async Task<Stream> OpenPipe(int index)
+        {
+            var stream = new NamedPipeClientStream(".", "discord-ipc-" + index, PipeDirection.InOut,
+                PipeOptions.Asynchronous, System.Security.Principal.TokenImpersonationLevel.Identification);
+            try { await Task.Run(() => stream.Connect(200)); return stream; }
+            catch { stream.Dispose(); throw; }
+        }
+
+        internal static async Task<Discord> OpenAsync(string clientId, CancellationToken token,
+            Func<int,Task<Stream>> open = null)
+        {
+            if (open == null) open = OpenPipe;
+            for (int index = 0; index < 10; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                Discord candidate = null;
+                try
+                {
+                    candidate = new Discord(await open(index));
+                    token.ThrowIfCancellationRequested();
+                    using (token.Register(candidate.Dispose))
+                        await candidate.ConnectAsync(clientId, token);
+                    token.ThrowIfCancellationRequested();
+                    return candidate;
+                }
+                catch (Exception)
+                {
+                    if (candidate != null) candidate.Dispose();
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+            throw new IOException("Discord did not accept the connection.");
+        }
 
         public async Task ConnectAsync(string clientId, CancellationToken token)
         {
-            for (int i = 0; i < 10 && pipe == null; i++)
-            {
-                token.ThrowIfCancellationRequested();
-                var p = new NamedPipeClientStream(".", "discord-ipc-" + i, PipeDirection.InOut, PipeOptions.Asynchronous);
-                try { await Task.Run(() => p.Connect(200)); pipe = p; }
-                catch (Exception) { p.Dispose(); }
-            }
             token.ThrowIfCancellationRequested();
-            if (pipe == null) throw new IOException("Open the Discord desktop app first.");
-            string reply = await SendAsync(0, new Dictionary<string, object> { { "v", 1 }, { "client_id", clientId } });
-            if (!reply.Contains("READY")) throw new IOException("Discord rejected the Application ID: " + reply);
+            await SendAsync(0, new Dictionary<string, object> { { "v", 1 }, { "client_id", clientId } });
         }
 
-        public async Task SetActivityAsync(Song song, TrackInfo info, long start, bool buttons)
+        public Task SetActivityAsync(Activity activity)
         {
-            object activity = null;
-            if (song != null)
-            {
-                var a = new Dictionary<string, object> {
-                    { "type", 2 }, { "details", Fit(song.Title) }, { "state", Fit(song.Artist) } };
-                if (song.Duration > 0)
-                    a["timestamps"] = new Dictionary<string, object> {
-                        { "start", start * 1000 }, { "end", (start + (long)song.Duration) * 1000 } };
-                if (info != null && info.CoverUrl != null)
-                {
-                    var assets = new Dictionary<string, object> { { "large_image", info.CoverUrl } };
-                    if (song.Album.Length > 0) assets["large_text"] = Fit(song.Album);
-                    a["assets"] = assets;
-                }
-                if (buttons)
-                {
-                    var list = new List<object>();
-                    if (info != null && info.Link != null && info.Link.Length <= 512) list.Add(Button("Listen on Apple Music", info.Link));
-                    string search = "https://www.youtube.com/results?search_query=" + Uri.EscapeDataString(song.Title + " " + song.Artist);
-                    if (search.Length <= 512) list.Add(Button("Search on YouTube", search));
-                    if (list.Count > 0) a["buttons"] = list;
-                }
-                activity = a;
-            }
-            string reply = await SendAsync(1, new Dictionary<string, object> {
+            return SendAsync(1, new Dictionary<string, object> {
                 { "cmd", "SET_ACTIVITY" }, { "nonce", Guid.NewGuid().ToString() },
-                { "args", new Dictionary<string, object> { { "pid", Process.GetCurrentProcess().Id }, { "activity", activity } } } });
-            if (reply.Contains("\"evt\":\"ERROR\"")) throw new IOException("Discord error: " + reply);
+                { "args", new Dictionary<string, object> { { "pid", Pid }, { "activity", activity.Data } } } });
         }
 
-        static object Button(string label, string url)
+        async Task WriteAsync(int op, byte[] body)
         {
-            return new Dictionary<string, object> { { "label", label }, { "url", url } };
-        }
-
-        static string Fit(string s)
-        {
-            s = string.IsNullOrEmpty(s) ? "Unknown" : s;
-            if (s.Length < 2) s = s.PadRight(2);
-            return s.Length > 128 ? s.Substring(0, 128) : s;
-        }
-
-        async Task<string> SendAsync(int op, object payload)
-        {
-            byte[] body = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(payload));
             byte[] frame = new byte[8 + body.Length];
             BitConverter.GetBytes(op).CopyTo(frame, 0);
             BitConverter.GetBytes(body.Length).CopyTo(frame, 4);
             body.CopyTo(frame, 8);
-            await pipe.WriteAsync(frame, 0, frame.Length);
-
-            var work = ReadReplyAsync();
-            if (await Task.WhenAny(work, Task.Delay(5000)) != work) throw new IOException("Discord did not answer.");
-            return await work;
+            await writer.WaitAsync();
+            try { await pipe.WriteAsync(frame, 0, frame.Length); }
+            finally { writer.Release(); }
         }
 
-        async Task<string> ReadReplyAsync()
+        internal bool Closed { get { return closed || (listener != null && listener.IsCompleted); } }
+
+        async Task SendAsync(int op, Dictionary<string, object> payload)
         {
-            byte[] header = await ReadExactAsync(8);
-            int length = BitConverter.ToInt32(header, 4);
-            if (length < 0 || length > 65536) throw new IOException("Unexpected reply from Discord.");
-            return Encoding.UTF8.GetString(await ReadExactAsync(length));
+            if (Closed || pending != null) throw new IOException("Discord pipe is not available.");
+            var response = pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            nonce = op == 0 ? null : (string)payload["nonce"];
+            try
+            {
+                if (listener == null) listener = ListenAsync();
+                var work = ExchangeAsync(op, payload, response.Task);
+                if (await Task.WhenAny(work, Task.Delay(5000)) != work)
+                {
+                    Dispose();
+                    Observe(work);
+                    throw new IOException("Discord did not answer.");
+                }
+                await work;
+                if (Closed) throw new IOException("Discord disconnected.");
+            }
+            catch { Dispose(); throw; }
+            finally { pending = null; }
+        }
+
+        static async void Observe(Task task)
+        {
+            try { await task; } catch (Exception) { } // Timed-out operation, pipe already closed.
+        }
+
+        async Task ExchangeAsync(int op, Dictionary<string,object> payload, Task<bool> response)
+        {
+            await WriteAsync(op, Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(payload)));
+            if (!await response) throw new IOException("Discord rejected or closed the request.");
+        }
+
+        // One reader serves the entire connection, including idle pings and disconnects.
+        async Task ListenAsync()
+        {
+            var json = new JavaScriptSerializer { RecursionLimit = 32 };
+            var utf8 = new UTF8Encoding(false,true);
+            int consecutive = 0;
+            try
+            {
+                while (!closed)
+                {
+                    byte[] header = await ReadExactAsync(8);
+                    int code = BitConverter.ToInt32(header, 0);
+                    int length = BitConverter.ToInt32(header, 4);
+                    if (length < 0 || length > 65536) break;
+                    byte[] bytes = await ReadExactAsync(length);
+                    if (++consecutive == 32) { consecutive = 0; await Task.Yield(); }
+                    if (code == 3) { await WriteAsync(4, bytes); continue; }
+                    if (code == 4) continue;
+                    if (code != 1) break;
+                    var reply = json.Deserialize<Dictionary<string,object>>(utf8.GetString(bytes));
+                    object evt, received, cmd;
+                    reply.TryGetValue("evt", out evt);
+                    reply.TryGetValue("nonce", out received);
+                    reply.TryGetValue("cmd", out cmd);
+                    var waiting = pending;
+                    if (waiting == null || waiting.Task.IsCompleted) continue;
+                    if (Equals(evt,"ERROR"))
+                    {
+                        if (received == null || Equals(received,nonce)) break;
+                        continue;
+                    }
+                    if (nonce == null ? Equals(evt,"READY") && Equals(cmd,"DISPATCH") :
+                        evt == null && Equals(received,nonce) && Equals(cmd,"SET_ACTIVITY"))
+                        waiting.TrySetResult(true);
+                }
+            }
+            catch (Exception) { } // Malformed or broken pipe. Reconnect on a new stream.
+            finally { Dispose(); }
         }
 
         async Task<byte[]> ReadExactAsync(int count)
@@ -212,10 +403,54 @@ namespace AppleMusicDiscord
             return buffer;
         }
 
-        public void Dispose() { if (pipe != null) pipe.Dispose(); }
+        public void Dispose()
+        {
+            if (closed) return;
+            closed = true;
+            var waiting = pending;
+            if (waiting != null) waiting.TrySetResult(false);
+            pipe.Dispose();
+        }
     }
 
-    class MainForm : Form
+    // Per connection. Only a matching acknowledgment advances the published state.
+    class Presence
+    {
+        string key;
+        long start;
+        DateTime sent = DateTime.MinValue, lastSong = DateTime.MinValue;
+        public string PublishedId { get; private set; }
+
+        public Activity Acknowledged { get; private set; }
+
+        internal async Task<bool> Update(Discord discord, Song song, TrackInfo info, bool buttons, DateTime now,
+            ActivityOptions options = null, OutputSample route = null, QualitySample quality = null)
+        {
+            if (discord.Closed) throw new IOException("Discord disconnected.");
+            options = options ?? new ActivityOptions();
+            var next = Activity.Build(song,info,buttons,options,route,now,quality);
+            double sinceSong = (now - lastSong).TotalSeconds;
+            bool throttle = sinceSong >= 0 && sinceSong < 4;
+            // Clear stale track or output evidence immediately while a replacement is throttled.
+            if (next.Data != null && throttle && (PublishedId != next.SongId ||
+                (Acknowledged != null && Acknowledged.OutputText.Length > 0 && Acknowledged.OutputText != next.OutputText) ||
+                (Acknowledged != null && Acknowledged.QualityText.Length > 0 && Acknowledged.QualityText != next.QualityText)))
+                next = Activity.Build(null,null,false,options,null,now);
+            double wait = (now - sent).TotalSeconds;
+            bool changed = key != next.Fingerprint || Math.Abs(next.Start - start) > 1500;
+            if (wait >= 0 && wait < 20 && (!changed || (next.Data != null && throttle))) return false;
+            await discord.SetActivityAsync(next);
+            sent = now;
+            if (next.Data != null) lastSong = now;
+            PublishedId = next.SongId;
+            key = next.Fingerprint;
+            start = next.Start;
+            Acknowledged = next;
+            return true;
+        }
+    }
+
+    partial class MainForm : Form
     {
         const int W = 420, H = 670;
         static readonly Color Accent = Color.FromArgb(250, 60, 90);
@@ -233,6 +468,15 @@ namespace AppleMusicDiscord
         readonly TextBox idBox = new TextBox();
         readonly CheckBox buttonsBox = new CheckBox { Text = "Show buttons on my Discord status" };
         readonly CheckBox startupBox = new CheckBox { Text = "Start with Windows" };
+        readonly CheckBox betaBox = new CheckBox { Text = "Include beta releases (optional)" };
+        readonly CheckBox artworkBox = new CheckBox { Text = "Send title + artist to Apple for covers" };
+        readonly CheckBox shareBox = new CheckBox { Text = "Share now and on next start" };
+        Discord active;
+        bool artwork, buttons;
+        int updateRequest;
+        bool freshForSharing;
+        string savedId, liveId;
+        string mediaError = "";
         readonly NotifyIcon tray = new NotifyIcon { Text = "Apple Music for Discord" };
         readonly Dictionary<string, TrackInfo> tracks = new Dictionary<string, TrackInfo>();
         readonly string folder = Path.Combine(
@@ -260,21 +504,32 @@ namespace AppleMusicDiscord
             catch (Exception) { Icon = SystemIcons.Application; }
 
             BuildSettings();
+            BuildQuality();
             var menu = new ContextMenuStrip();
             menu.Items.Add("Open", null, (s, e) => Restore());
-            menu.Items.Add("Start / stop sharing", null, (s, e) => ToggleSharing());
+            var toggle = menu.Items.Add("&Share to Discord", null, (s, e) => ToggleSharing());
+            menu.Opening += (s, e) => toggle.Text = sharing == null ? "&Share to Discord" : "&Stop sharing";
+            menu.Items.Add("Song &quality...", null, (s,e) => { Restore(); EditQuality(); });
+            menu.Items.Add("Se&ttings", null, (s, e) => { Restore(); ShowSettings(); });
             menu.Items.Add("Exit", null, (s, e) => Close());
             tray.Icon = Icon;
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += (s, e) => Restore();
-            Resize += (s, e) => { if (WindowState == FormWindowState.Minimized) { Hide(); tray.Visible = true; } };
-            FormClosed += (s, e) => { if (sharing != null) sharing.Cancel(); tray.Dispose(); };
+            ShowInTaskbar = true;
+            Resize += (s, e) => tray.Visible = WindowState == FormWindowState.Minimized;
+            FormClosed += (s, e) => { Stop(); tray.Dispose(); menu.Dispose(); };
 
             Shown += (s, e) =>
             {
                 WatchAsync();
-                if (ValidId()) ToggleSharing(); else panel.Visible = true;
-                if (inTray && ValidId()) WindowState = FormWindowState.Minimized;
+                if (!ValidId()) ShowSettings();
+                else if (shareBox.Checked) ToggleSharing();
+                if (inTray && ValidId())
+                {
+                    WindowState = FormWindowState.Minimized;
+                    Hide();
+                    tray.Visible = true;
+                }
             };
         }
 
@@ -298,9 +553,31 @@ namespace AppleMusicDiscord
 
         // ---------- settings ----------
 
+        void ShowSettings()
+        {
+            ++updateRequest;
+            draftOptions = options;
+            idBox.Text = savedId;
+            shareBox.Checked = sharing != null || (savedId.Length == 0 && EnabledPreference("sharing.txt"));
+            artworkBox.Checked = artwork;
+            buttonsBox.Checked = buttons;
+            betaBox.Checked = ReadFile("channel.txt") == "beta";
+            panel.Visible = true;
+            idBox.Focus();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys key)
+        {
+            if (key == (Keys.Control | Keys.Q)) { EditQuality(); return true; }
+            if (key == (Keys.Control | Keys.Oemcomma)) { ShowSettings(); return true; }
+            if (key == Keys.Escape && panel.Visible) { panel.Visible = false; return true; }
+            if (key == (Keys.Control | Keys.S) && !panel.Visible) { ToggleSharing(); return true; }
+            return base.ProcessCmdKey(ref msg, key);
+        }
+
         void BuildSettings()
         {
-            panel.SetBounds(S(30), S(150), S(360), S(330));
+            panel.SetBounds(S(30), S(55), S(360), S(530));
             panel.BackColor = Color.FromArgb(30, 30, 38);
             panel.Visible = false;
             Add(new Label { Text = "Settings", Font = new Font("Segoe UI Semibold", 15) }, 24, 18, 300, 34);
@@ -308,20 +585,52 @@ namespace AppleMusicDiscord
             idBox.BackColor = Color.FromArgb(46, 46, 56);
             idBox.ForeColor = Color.White;
             idBox.BorderStyle = BorderStyle.FixedSingle;
+            idBox.AccessibleName = "Discord Application ID";
             Add(idBox, 24, 92, 312, 26);
             var link = new LinkLabel { Text = "Get your ID from the Discord Developer Portal", LinkColor = Accent };
             link.LinkClicked += (s, e) => Open("https://discord.com/developers/applications");
             Add(link, 24, 126, 320, 22);
             Add(buttonsBox, 24, 166, 320, 26);
             Add(startupBox, 24, 198, 320, 26);
+            Add(shareBox, 24, 230, 320, 26);
+            Add(artworkBox, 24, 262, 320, 26);
+            Add(betaBox, 24, 294, 320, 26);
+            betaBox.Checked = ReadFile("channel.txt") == "beta";
+            panel.VisibleChanged += (s,e) => { if (!panel.Visible) ++updateRequest; };
+            betaBox.CheckedChanged += (s,e) => ++updateRequest;
+            var check = new Button { Text = "Check for updates  /  " + Updates.Current, FlatStyle = FlatStyle.Flat };
+            check.Click += async (sender, args) =>
+            {
+                int request = ++updateRequest;
+                check.Enabled = false;
+                check.Text = "Checking GitHub...";
+                try { await Updates.Check(this, betaBox.Checked,
+                    () => !IsDisposed && panel.Visible && request == updateRequest); }
+                finally
+                {
+                    if (!IsDisposed)
+                    {
+                        check.Enabled = true;
+                        check.Text = "Check for updates  /  " + Updates.Current;
+                    }
+                }
+            };
+            var activity = new Button { Text = "&Activity and preview...", FlatStyle = FlatStyle.Flat };
+            activity.Click += (sender,args) => EditActivity();
+            Add(activity,24,332,312,36);
+            Add(check, 24, 378, 312, 36);
             var save = new Button { Text = "Save", FlatStyle = FlatStyle.Flat, BackColor = Accent };
             save.FlatAppearance.BorderSize = 0;
             save.Click += (s, e) => Save();
-            Add(save, 24, 258, 312, 40);
+            Add(save, 24, 436, 312, 40);
+            Add(new Label { Text = "Ctrl+,  Settings      Ctrl+S  Share / stop" }, 24, 490, 312, 24);
             Controls.Add(panel);
 
-            idBox.Text = ReadFile("id.txt");
-            buttonsBox.Checked = ReadFile("buttons.txt") != "off";
+            options = draftOptions = ActivityOptions.Decode(ReadFile("activity.txt"));
+            savedId = idBox.Text = ReadFile("id.txt");
+            artwork = EnabledPreference("artwork.txt");
+            shareBox.Checked = EnabledPreference("sharing.txt");
+            buttons = buttonsBox.Checked = ReadFile("buttons.txt") != "off";
             try
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
@@ -339,15 +648,25 @@ namespace AppleMusicDiscord
 
         int S(int value) { return (int)(value * scale); }
 
+        // Preserve existing installations, but a damaged preference must not enable sharing.
+        bool EnabledPreference(string name)
+        {
+            try { return File.ReadAllText(Path.Combine(folder, name)).Trim() == "on"; }
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
         string ReadFile(string name)
         {
             try { return File.ReadAllText(Path.Combine(folder, name)).Trim(); }
             catch (Exception) { return ""; }
         }
 
-        bool ValidId()
+        bool ValidId(string candidate = null)
         {
-            string id = idBox.Text.Trim();
+            string id = candidate ?? savedId;
             ulong value;
             return id.Length >= 17 && id.Length <= 20 && id[0] != '0'
                 && ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out value);
@@ -355,10 +674,21 @@ namespace AppleMusicDiscord
 
         void Save()
         {
-            if (!ValidId()) { MessageBox.Show(this, "The Application ID is a long number. Please paste it again.", Text); return; }
+            if (shareBox.Checked && !ValidId(idBox.Text.Trim())) { MessageBox.Show(this, "The Application ID is a long number. Please paste it again.", Text); return; }
+            // Privacy takes effect even if a later registry or file write fails.
+            if (sharing != null) Stop();
             try
             {
                 Directory.CreateDirectory(folder);
+                File.WriteAllText(Path.Combine(folder, "sharing.txt"), "off");
+                if (idBox.Text.Trim().Length != 0 && !ValidId(idBox.Text.Trim()))
+                {
+                    MessageBox.Show(this, "Sharing is off. Enter a valid ID or clear the field to save other settings.", Text);
+                    return;
+                }
+                File.WriteAllText(Path.Combine(folder, "activity.txt"), draftOptions.Encode());
+                File.WriteAllText(Path.Combine(folder, "artwork.txt"), artworkBox.Checked ? "on" : "off");
+                File.WriteAllText(Path.Combine(folder, "channel.txt"), betaBox.Checked ? "beta" : "stable");
                 File.WriteAllText(Path.Combine(folder, "id.txt"), idBox.Text.Trim());
                 File.WriteAllText(Path.Combine(folder, "buttons.txt"), buttonsBox.Checked ? "on" : "off");
                 using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
@@ -367,10 +697,17 @@ namespace AppleMusicDiscord
                     else key.DeleteValue("AppleMusicDiscord", false);
                 }
             }
-            catch (Exception ex) { MessageBox.Show(this, "Could not save: " + ex.Message, Text); return; }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Sharing stopped for now. Settings may not persist. Check before restarting.\n" + ex.Message, Text);
+                return;
+            }
             panel.Visible = false;
-            if (sharing != null) ToggleSharing(); // reconnect with the new ID
-            ToggleSharing();
+            savedId = idBox.Text.Trim();
+            options = draftOptions;
+            artwork = artworkBox.Checked;
+            buttons = buttonsBox.Checked;
+            if (shareBox.Checked) ToggleSharing();
         }
 
         // ---------- reading music ----------
@@ -393,12 +730,19 @@ namespace AppleMusicDiscord
             {
                 try
                 {
+                    var requestOwner = sharing;
                     song = await Media.ReadAsync();
-                    info = song == null ? null : Lookup(song);
+                    freshForSharing = sharing != null && requestOwner == sharing;
+                    if (IsDisposed) return;
+                    mediaError = "";
+                    info = song == null || !freshForSharing || !artwork || song.Artist.Length == 0 ? null : Lookup(song);
                 }
-                catch (Exception ex) { song = null; info = null; message = "Cannot read Apple Music: " + ex.Message; }
+                catch (Exception) { song = null; info = null; mediaError = "Apple Music unavailable. Retrying..."; }
                 if (IsDisposed) return;
-                Invalidate();
+                RefreshOutput();
+                RefreshQuality();
+                tray.Text = "Apple Music for Discord - " + State();
+                if (Visible) Invalidate();
                 await Task.Delay(1000);
             }
 #endif
@@ -408,10 +752,27 @@ namespace AppleMusicDiscord
         {
             TrackInfo found;
             if (tracks.TryGetValue(s.Id, out found)) return found;
-            if (tracks.Count > 30) tracks.Clear();
+            if (tracks.Count >= 16) ClearTracks();
             found = tracks[s.Id] = new TrackInfo();
             FetchAsync(s, found);
             return found;
+        }
+
+        void ClearTracks()
+        {
+            info = null;
+            foreach (var track in tracks.Values)
+            {
+                if (track.Cover != null) track.Cover.Dispose();
+                if (track.Backdrop != null) track.Backdrop.Dispose();
+            }
+            tracks.Clear();
+        }
+
+        bool Cached(Song s, TrackInfo target)
+        {
+            TrackInfo cached;
+            return tracks.TryGetValue(s.Id, out cached) && cached == target;
         }
 
         // Cover and song link come from Apple's public iTunes search.
@@ -423,30 +784,41 @@ namespace AppleMusicDiscord
                 string country = "us";
                 try { country = RegionInfo.CurrentRegion.TwoLetterISORegionName.ToLowerInvariant(); }
                 catch (Exception) { }
-                using (var web = new WebClient { Encoding = Encoding.UTF8 })
                 {
-                    string json = await web.DownloadStringTaskAsync("https://itunes.apple.com/search?media=music&entity=song&limit=10&country="
-                        + country + "&term=" + Uri.EscapeDataString(s.Title + " " + s.Artist));
+                    string query = "https://itunes.apple.com/search?media=music&entity=song&limit=10&country="
+                        + country + "&term=" + Uri.EscapeDataString(s.Title + " " + s.Artist);
+                    string json = Encoding.UTF8.GetString(await Task.Run(() => Updates.Fetch(query, 524288, false)));
+                    if (!Cached(s,target)) return;
                     var data = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(json);
                     var results = ((object[])data["results"]).Cast<Dictionary<string, object>>().ToList();
-                    var sameArtist = results.Where(r => Has(Text_(r, "artistName"), s.Artist) || Has(s.Artist, Text_(r, "artistName"))).ToList();
-                    var best = sameArtist.FirstOrDefault(r => Has(Text_(r, "trackName"), s.Title) && Has(Text_(r, "collectionName"), s.Album))
-                        ?? sameArtist.FirstOrDefault(r => Has(Text_(r, "trackName"), s.Title));
-                    target.Link = best != null ? Text_(best, "trackViewUrl")
-                        : "https://music.apple.com/" + country + "/search?term=" + Uri.EscapeDataString(s.Title + " " + s.Artist);
+                    var sameArtist = results.Where(r => Same(Text_(r, "artistName"), s.Artist)).ToList();
+                    var best = sameArtist.FirstOrDefault(r => Same(Text_(r, "trackName"), s.Title) && Has(Text_(r, "collectionName"), s.Album))
+                        ?? sameArtist.FirstOrDefault(r => Same(Text_(r, "trackName"), s.Title));
+                    target.ApplyTrackLink(best);
+                    if (target.Link == null)
+                        target.Link = "https://music.apple.com/" + country + "/search?term=" + Uri.EscapeDataString(s.Title + " " + s.Artist);
                     var picture = best;
                     if (picture == null) return;
                     string url = Text_(picture, "artworkUrl100").Replace("100x100", "600x600");
-                    using (var stream = new MemoryStream(await web.DownloadDataTaskAsync(url)))
+                    Uri cover;
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out cover) || cover.Scheme != "https" || cover.UserInfo != "" || !cover.IsDefaultPort ||
+                        !cover.Host.EndsWith(".mzstatic.com", StringComparison.OrdinalIgnoreCase)) return;
+                    byte[] bytes = await Task.Run(() => Updates.Fetch(url, 4194304, false));
+                    if (!Cached(s,target)) return;
+                    using (var stream = new MemoryStream(bytes))
                     using (var image = Image.FromStream(stream))
+                    {
+                        if (image.Width > 2048 || image.Height > 2048) return;
                         target.Cover = new Bitmap(image);
+                    }
                     target.Backdrop = Shrink(target.Cover);
                     target.CoverUrl = url;
                 }
             }
             catch (Exception) { retry = true; }
-            if (retry)
+            if (retry && Cached(s,target))
             {
+                if (target.Cover != null) { target.Cover.Dispose(); target.Cover = null; }
                 await Task.Delay(15000);
                 TrackInfo cached;
                 if (tracks.TryGetValue(s.Id, out cached) && cached == target) tracks.Remove(s.Id);
@@ -454,6 +826,7 @@ namespace AppleMusicDiscord
             if (!IsDisposed) Invalidate();
         }
 
+        static bool Same(string a, string b) { return string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase); }
         static bool Has(string text, string part) { return text.IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0; }
 
         static string Text_(Dictionary<string, object> d, string key)
@@ -476,41 +849,71 @@ namespace AppleMusicDiscord
 
         // ---------- Discord ----------
 
-        async void ToggleSharing()
+        void Stop()
         {
-            if (sharing != null) { sharing.Cancel(); sharing = null; connected = false; message = ""; Invalidate(); return; }
-            if (!ValidId()) { Restore(); panel.Visible = true; return; }
+            if (sharing != null) sharing.Cancel();
+            sharing = null;
+            freshForSharing = false;
+            outputMonitor.Reset();
+            quality.Clear();
+            PaintQuality();
+            acknowledged = null;
+            if (active != null) active.Dispose();
+            active = null;
+            connected = published = false;
+            liveId = message = "";
+            ClearTracks();
+            if (!IsDisposed) Invalidate();
+        }
+
+        void ToggleSharing()
+        {
+            if (sharing == null && !ValidId()) { Restore(); ShowSettings(); return; }
+            bool start = sharing == null;
+            if (!start) Stop();
+            shareBox.Checked = start;
+            message = "";
+            try
+            {
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(Path.Combine(folder,"sharing.txt"), start ? "on" : "off");
+            }
+            catch (IOException) { message = "Sharing preference could not be saved."; }
+            catch (UnauthorizedAccessException) { message = "Sharing preference could not be saved."; }
+            if (start && message.Length != 0)
+            {
+                shareBox.Checked = false;
+                MessageBox.Show(this, message + " Sharing remains off.", Text);
+                return;
+            }
+            if (start) StartSharing();
+            else if (message.Length != 0) MessageBox.Show(this, "Sharing stopped for now. Settings could not be saved and sharing may restart next time.", Text);
+        }
+
+        async void StartSharing()
+        {
             var source = sharing = new CancellationTokenSource();
             var token = source.Token;
-            string id = idBox.Text.Trim();
+            string id = savedId;
             while (!token.IsCancellationRequested)
             {
                 try
                 {
                     // Closing the pipe (on Stop or exit) also clears the activity
-                    using (var discord = new Discord())
+                    using (var discord = await Discord.OpenAsync(id, token))
                     {
-                        await discord.ConnectAsync(id, token);
-                        string lastKey = null;
-                        long lastStart = 0;
-                        var sent = DateTime.MinValue;
+                        token.ThrowIfCancellationRequested();
+                        active = discord;
+                        var presence = new Presence();
                         while (!token.IsCancellationRequested)
                         {
-                            Song s = song != null && song.Playing ? song : null;
-                            TrackInfo i = s == null ? null : info;
-                            long start = s == null ? 0 : (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds - (long)s.Position;
-                            string key = s == null ? "" : s.Id + (i == null ? "" : i.CoverUrl + i.Link) + buttonsBox.Checked;
-                            bool changed = key != lastKey || Math.Abs(start - lastStart) > 3;
-                            double wait = (DateTime.UtcNow - sent).TotalSeconds;
-                            // Discord limits how often the status can change
-                            if ((changed && wait >= 4) || wait >= 15)
+                            if (await presence.Update(discord, freshForSharing ? song : null, info, buttons, DateTime.UtcNow, options, outputMonitor.Current, shareBadge ? quality.Current : null))
                             {
-                                if (changed) { lastKey = key; lastStart = start; }
-                                sent = DateTime.UtcNow;
-                                await discord.SetActivityAsync(s, i, lastStart, buttonsBox.Checked);
-                                if (token.IsCancellationRequested) break;
+                                token.ThrowIfCancellationRequested();
                                 connected = true;
-                                published = s != null;
+                                acknowledged = presence.Acknowledged;
+                                liveId = presence.PublishedId;
+                                published = liveId != null;
                                 message = "";
                                 Invalidate();
                             }
@@ -518,17 +921,25 @@ namespace AppleMusicDiscord
                         }
                     }
                 }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
+                catch (OperationCanceledException) { if (!token.IsCancellationRequested) connected = false; }
+                catch (Exception)
                 {
                     if (token.IsCancellationRequested || IsDisposed) break;
                     connected = false;
-                    message = ex.Message;
+                    message = "Discord unavailable. Retrying in 5 seconds.";
                     Invalidate();
+                }
+                if (!token.IsCancellationRequested)
+                {
+                    active = null;
+                    acknowledged = null;
+                    liveId = null;
+                    published = false;
                 }
                 if (!token.IsCancellationRequested)
                     try { await Task.Delay(5000, token); } catch (OperationCanceledException) { }
             }
+            source.Dispose();
         }
 
         // ---------- mouse ----------
@@ -541,9 +952,10 @@ namespace AppleMusicDiscord
 
         bool Clickable(PointF p)
         {
+            if (panel.Visible) return GearBox.Contains(p);
             if (GearBox.Contains(p) || ShareBox.Contains(p)) return true;
             if (song == null) return false;
-            return PrevBox.Contains(p) || PlayBox.Contains(p) || NextBox.Contains(p) || SeekBox.Contains(p)
+            return PrevBox.Contains(p) || PlayBox.Contains(p) || NextBox.Contains(p) || (song.Duration > 0 && SeekBox.Contains(p))
                 || (CoverBox.Contains(p) && info != null && info.Link != null);
         }
 
@@ -566,15 +978,16 @@ namespace AppleMusicDiscord
             if (e.Button != MouseButtons.Left || !Clickable(p)) return;
             try
             {
-                if (GearBox.Contains(p)) panel.Visible = !panel.Visible;
+                if (GearBox.Contains(p)) { if (panel.Visible) panel.Visible = false; else ShowSettings(); }
+                else if (panel.Visible) return;
                 else if (ShareBox.Contains(p)) ToggleSharing();
                 else if (PrevBox.Contains(p)) await Media.ControlAsync("TrySkipPreviousAsync");
                 else if (PlayBox.Contains(p)) await Media.ControlAsync("TryTogglePlayPauseAsync");
                 else if (NextBox.Contains(p)) await Media.ControlAsync("TrySkipNextAsync");
-                else if (SeekBox.Contains(p))
+                else if ((song.Duration > 0 && SeekBox.Contains(p)))
                 {
                     double part = Math.Max(0, Math.Min(1, (p.X - Bar.X) / Bar.Width));
-                    await Media.ControlAsync("TryChangePlaybackPositionAsync", (long)(part * song.Duration * TimeSpan.TicksPerSecond));
+                    await Media.ControlAsync("TryChangePlaybackPositionAsync", (long)((song.Offset + part * song.Duration) * TimeSpan.TicksPerSecond));
                 }
                 else Open(info.Link);
             }
@@ -621,6 +1034,13 @@ namespace AppleMusicDiscord
             }
         }
 
+        string State()
+        {
+            return sharing == null ? "Not sharing" : !connected ? "Connecting..." :
+                song == null ? "Waiting for music" : !song.Playing ? "Paused" :
+                published && liveId == song.Id && song.Eligible(DateTime.UtcNow) ? "Live on Discord" : "Updating...";
+        }
+
         static string Time(double seconds)
         {
             var t = TimeSpan.FromSeconds(seconds);
@@ -651,9 +1071,7 @@ namespace AppleMusicDiscord
             }
 
             // top bar
-            string state = sharing == null ? "Not sharing" : !connected ? "Connecting..." :
-                published && song != null && song.Playing ? "Live on Discord" :
-                song == null ? "Waiting for music" : !song.Playing ? "Paused" : "Updating...";
+            string state = State();
             Fill(g, Color.FromArgb(90, 0, 0, 0), new RectangleF(16, 14, 150, 28), 14);
             using (var dot = new SolidBrush(sharing == null ? Color.Gray : connected ? Color.FromArgb(60, 220, 130) : Color.Orange))
                 g.FillEllipse(dot, 28, 24, 8, 8);
@@ -732,7 +1150,7 @@ namespace AppleMusicDiscord
             Color fillColor = sharing == null ? (hover ? Color.FromArgb(255, 90, 115) : Accent) : Color.FromArgb(hover ? 80 : 45, 255, 255, 255);
             Fill(g, fillColor, ShareBox, 20);
             Write(g, sharing == null ? "Share to Discord" : "Stop sharing", 14, white, ShareBox, StringAlignment.Center, true);
-            Write(g, message, 11, Color.FromArgb(255, 180, 120), new RectangleF(16, 640, 388, 20));
+            Write(g, mediaError.Length > 0 ? mediaError : message, 11, Color.FromArgb(255, 180, 120), new RectangleF(16, 640, 388, 20));
         }
     }
 
@@ -747,10 +1165,11 @@ namespace AppleMusicDiscord
             bool first;
             using (new Mutex(true, "AppleMusicDiscordApp", out first))
             {
-                if (!first) { MessageBox.Show("The app is already running. Check the system tray.", "Apple Music for Discord"); return; }
+                if (!first) { MessageBox.Show("The app is already running. Check the taskbar or system tray.", "Apple Music for Discord"); return; }
                 try { SetProcessDPIAware(); }
                 catch (Exception) { }
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                if ((int)ServicePointManager.SecurityProtocol != 0)
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainForm(args.Contains("--tray")));

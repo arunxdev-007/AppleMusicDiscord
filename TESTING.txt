@@ -1,0 +1,29 @@
+Apple Music for Discord 3.2.0-beta.4 | private unsigned Windows build
+Exit earlier copies from the tray. Extract all files. No installation required.
+Keep Windows security enabled. The standalone player uses your existing preferences,
+including automatic Discord sharing if previously enabled. Avoid changing startup
+while testing from a temporary folder. Close this copy before reopening your old app.
+
+1. Run AppleMusicDiscord.exe on Windows with .NET Framework 4.8.
+2. Start playback in the packaged English Apple Music app. Leave the main window visible.
+3. Ctrl+Q > No manual label > enable visible playback badge reading > Apply.
+   Wait 6-10 seconds. Compare with the current playing badge, not the album page.
+   Reopen Ctrl+Q for the latest diagnostic if unknown. A manual choice stays marked.
+4. To publish, enable Include this quality label on Discord, Apply and enable Share
+   to Discord. Check Activity and preview and a second Discord account after refresh.
+5. Switch tracks, pause, and minimize Apple Music. Check the previous automatic label
+   disappears. Resume with the window visible. Disable sharing to check removal.
+6. Minimize the companion itself. Its taskbar button should stay. Click it to restore.
+   Repeat and try the tray Open action. Explicit --tray startup still starts hidden.
+7. If detection fails, report the exact diagnostic, Apple Music version, display
+   language and visible playback badge wording. No account or song details needed.
+
+The badge reports the app's displayed tier. No audio capture, DAC measurement,
+mix-rate inference or catalog inference. Some layouts expose no trusted badge.
+Windows shared mix is separate. The reader requires two agreeing readings.
+Changes include split playback groups, artist/album suffix handling, explicit
+quality details and accessibility ItemStatus, and taskbar-preserving minimize.
+Cloud checks: 203 offline checks using fixtures and mock IPC, setup payload
+verification and simulated window handlers. Real Windows, UI Automation and
+Discord rendering still require acceptance. No Windows installation performed.
+50ff41890afd22f797ce8cd45d03c44895d2a147acffb77cbf42c88480dbd420  AppleMusicDiscord.exe
